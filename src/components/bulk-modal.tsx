@@ -36,12 +36,19 @@ export function BulkModal({
   );
 
   async function applyAll(action: "commit" | "pr") {
-    const startedAt = Date.now();
     setPending(action);
     setFailures([]);
     setFinished(0);
     for (const plan of actionable) {
       setCursor(plan.repo.fullName);
+      const repoStartedAt = Date.now();
+      const issueCount = Math.max(
+        1,
+        cleanupIssuesFromFindings(plan.repo.findings, plan.changes).length || plan.repo.findings.length,
+      );
+      // Play the broom animation fully for every repository, even when the
+      // remediation API returns instantly (100+ repos must not flash past).
+      const minDisplayMs = Math.min(3400, Math.max(1800, 1400 + issueCount * 350));
       try {
         const response = await fetch("/api/remediate", {
           method: "POST",
@@ -64,11 +71,11 @@ export function BulkModal({
           { name: plan.repo.fullName, message: cause instanceof Error ? cause.message : "Remediation failed" },
         ]);
       } finally {
+        const remaining = minDisplayMs - (Date.now() - repoStartedAt);
+        if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
         setFinished((count) => count + 1);
       }
     }
-    const remaining = 2800 - (Date.now() - startedAt);
-    if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
     setCursor(null);
     setPending(null);
   }
