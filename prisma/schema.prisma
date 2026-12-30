@@ -144,3 +144,40 @@ model Activity {
   @@index([userId, createdAt(sort: Desc)])
   @@index([action, outcome, createdAt(sort: Desc)])
 }
+
+/// A developer machine running the RepoShield CLI. Only the SHA-256 hash of
+/// its bearer token is stored; the token itself is shown once at creation.
+model Machine {
+  id         String     @id @default(cuid())
+  label      String
+  hostname   String?
+  userLabel  String?
+  tokenHash  String     @unique
+  lastSeenAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime   @default(now())
+  updatedAt  DateTime   @updatedAt
+  events     CliEvent[]
+}
+
+/// Metadata-only CLI telemetry. Deliberately has no code or snippet fields:
+/// a compromised machine must not be able to upload source through this table.
+model CliEvent {
+  id         String   @id @default(cuid())
+  eventId    String   @unique
+  machineId  String
+  machine    Machine  @relation(fields: [machineId], references: [id], onDelete: Cascade)
+  type       String
+  command    String?
+  repo       String?
+  rule       String?
+  path       String?
+  line       Int?
+  fileHash   String?
+  cliVersion String?
+  createdAt  DateTime @default(now())
+
+  @@index([machineId, createdAt(sort: Desc)])
+  @@index([repo, createdAt(sort: Desc)])
+  @@index([type, createdAt(sort: Desc)])
+}

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """RepoShield local Git gate. Standard library only; never imports repository code."""
 import argparse
+import getpass
 import hashlib
 import json
 import os
@@ -8,11 +9,14 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import uuid
 import tempfile
 from urllib.parse import urlencode, urlparse
+from urllib.request import Request, urlopen
 
 GIT = '/usr/bin/git'
 MAX_BLOB = 8 * 1024 * 1024
@@ -164,6 +168,7 @@ def approve(commits):
         for f in findings[:100]:
             # JSON escaping prevents malicious filenames from controlling the terminal.
             print(json.dumps(f, ensure_ascii=True), file=sys.stderr)
+        report_findings(findings)
         raise ThreatDetected(str(len(findings)) + ' finding(s). No project code was run. Fix the listed files and rescan.')
 
 def approve_staged():
@@ -175,6 +180,7 @@ def approve_staged():
         for item in findings[:100]:
             item.pop('commit', None);item['snapshot'] = 'staged'
             print(json.dumps(item, ensure_ascii=True), file=sys.stderr)
+        report_findings(findings)
         raise ThreatDetected('Staged snapshot blocked. Fix and stage the listed files, then retry the commit. Nothing was automatically edited.')
     if git('write-tree').stdout.decode().strip() != tree:
         raise Blocked('Staged files changed during inspection. Retry the commit.')
@@ -483,6 +489,7 @@ def approve_pull(old, new, commits):
             remaining.append(item)
     if remaining:
         for item in remaining[:100]:print(json.dumps(item, ensure_ascii=True), file=sys.stderr)
+        report_findings(remaining)
         raise ThreatDetected(str(len(remaining)) + ' unresolved historical finding(s). Pull blocked; repair the remote branch or review the affected tags. No project code was run.')
     print('RepoShield: historical payloads have an exact, locally verified repair commit. Infected history remains in Git; only the inspected final snapshot will be checked out.')
 
@@ -836,7 +843,7 @@ def install(runtime):
 
 
 # Global protection is scoped to the current OS account, like npm -g with a user prefix.
-VERSION = '0.4.0'
+VERSION = '0.5.0'
 HOOK_NAMES = ['applypatch-msg','pre-applypatch','post-applypatch','pre-commit','pre-merge-commit',
     'prepare-commit-msg','commit-msg','post-commit','pre-rebase','post-checkout','post-merge',
     'pre-push','pre-auto-gc','post-rewrite','sendemail-validate','reference-transaction',
@@ -856,6 +863,177 @@ def save_global(state):
     tmp = home / ('state-' + uuid.uuid4().hex + '.tmp')
     tmp.write_text(json.dumps(state, indent=2));tmp.chmod(0o600)
     os.replace(tmp, home / 'state.json')
+
+# Opt-in CLI event reporting. Off unless enrolled (machine.json in the global
+# home, separate from state.json so enable/disable cannot wipe it) or configured
+# by environment. When off, no network call is made and verdicts and exit codes
+# are unchanged. Events never carry code, snippets or secrets: only the event
+# type, repository name, rule, repo-relative path, line and file hash.
+REPORT_COMMAND = None
+MAX_REPORT_EVENTS = 100
+
+def machine_config():
+    try:
+        data = json.loads((global_home() / 'machine.json').read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def reporting_config():
+    saved = machine_config()
+    url = os.environ.get('REPOSHIELD_REPORT_URL') or saved.get('report_url')
+    token = os.environ.get('REPOSHIELD_MACHINE_TOKEN') or saved.get('machine_token')
+    if not isinstance(url, str) or not isinstance(token, str):
+        return None
+    url = url.strip().rstrip('/');token = token.strip()
+    parsed = urlparse(url)
+    if not token or parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return None
+    label = saved.get('label');hostname = saved.get('hostname')
+    return {'report_url': url, 'machine_token': token,
+            'label': label if isinstance(label, str) and label.strip() else None,
+            'hostname': hostname if isinstance(hostname, str) and hostname.strip() else None}
+
+def reporting_status_line():
+    config = reporting_config()
+    if not config:
+        return 'Event reporting: OFF (opt in with: reposhield enroll <report_url> <token> [label])'
+    parsed = urlparse(config['report_url'])
+    host = parsed.hostname + (':' + str(parsed.port) if parsed.port else '')
+    return 'Event reporting: ON (' + host + ')'
+
+def configure_enroll(args):
+    home = global_home();target = home / 'machine.json'
+    if args == ['--off']:
+        try:target.unlink()
+        except FileNotFoundError:pass
+        print('RepoShield event reporting: OFF (machine enrollment removed).')
+        if os.environ.get('REPOSHIELD_REPORT_URL') or os.environ.get('REPOSHIELD_MACHINE_TOKEN'):
+            print('Note: REPOSHIELD_REPORT_URL / REPOSHIELD_MACHINE_TOKEN are still set in the environment and keep reporting on.', file=sys.stderr)
+        return
+    if args in (['--help'], ['-h']):
+        print('Usage: reposhield enroll <report_url> <token> [label]');print('       reposhield enroll --off');return
+    if len(args) < 2 or args[0].startswith('-'):
+        raise Blocked('Usage: reposhield enroll <report_url> <token> [label], or reposhield enroll --off to stop reporting.')
+    url = args[0].strip().rstrip('/');token = args[1].strip();label = ' '.join(args[2:]).strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname or not token:
+        raise Blocked('Usage: reposhield enroll <report_url> <token> [label]. The report URL must be an http(s) URL and the token must not be empty.')
+    if parsed.scheme == 'http' and parsed.hostname not in ('localhost', '127.0.0.1', '::1'):
+        print('Warning: reporting over plain http sends the machine token unencrypted; use https outside local testing.', file=sys.stderr)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700);home.chmod(0o700)
+    data = {'report_url': url, 'machine_token': token}
+    if label:data['label'] = label
+    tmp = home / ('machine-' + uuid.uuid4().hex + '.tmp')
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'w') as handle:handle.write(json.dumps(data, indent=2) + '\n')
+        os.replace(tmp, target)
+    except BaseException:
+        try:tmp.unlink()
+        except OSError:pass
+        raise
+    print('RepoShield event reporting: ON (' + parsed.hostname + ').')
+    print('Sent per event: type, repository, rule, repo-relative path, line and file hash. No code, snippets or secrets leave this machine.')
+    print('Stop any time with: reposhield enroll --off')
+
+def repo_context():
+    """(repository full name, checkout root or None) for event reporting only."""
+    try:repo_root = root()
+    except Exception:return Path.cwd().name or 'unknown', None
+    try:
+        url = git('remote', 'get-url', 'origin', check=False).stdout.decode('utf8', 'replace').strip()
+    except Exception:
+        url = ''
+    name = ''
+    if '://' in url:
+        name = urlparse(url).path.strip('/')
+    elif re.match(r'[^@/]+@[^/:]+:', url):
+        name = url.split(':', 1)[1].strip('/')
+    if name.endswith('.git'):name = name[:-4]
+    if name and '..' not in name.split('/') and re.fullmatch(r'[A-Za-z0-9_.\-/]+', name):
+        return name[:200], repo_root
+    return repo_root.name or 'unknown', repo_root
+
+def file_hash(repo_root, relative_path):
+    """SHA-256 of a safely readable regular file inside the checkout, else None."""
+    try:
+        if repo_root is None or not isinstance(relative_path, str):
+            return None
+        parts = Path(relative_path).parts
+        if Path(relative_path).is_absolute() or '..' in parts or not parts:
+            return None
+        root_resolved = repo_root.resolve()
+        target = root_resolved.joinpath(*parts)
+        if root_resolved not in target.resolve().parents:
+            return None
+        info = os.lstat(target)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BLOB:
+            return None
+        fd = os.open(target, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        digest = hashlib.sha256();total = 0
+        with os.fdopen(fd, 'rb') as handle:
+            if os.fstat(handle.fileno()).st_size > MAX_BLOB:
+                return None
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:break
+                total += len(chunk)
+                if total > MAX_BLOB:return None
+                digest.update(chunk)
+        return digest.hexdigest()
+    except Exception:
+        return None
+
+def report_events(events):
+    """Best-effort opt-in reporting; every failure is swallowed by design so
+    reporting can never change a guard verdict or exit code."""
+    try:
+        config = reporting_config()
+        if not config or not events:
+            return
+        allowed = ('type', 'repo', 'rule', 'path', 'line', 'command', 'fileHash')
+        clean = []
+        for event in events[:MAX_REPORT_EVENTS]:
+            item = {'eventId': uuid.uuid4().hex}
+            for key in allowed:
+                if event.get(key) is not None:item[key] = event[key]
+            clean.append(item)
+        try:user_label = config['label'] or getpass.getuser()
+        except Exception:user_label = config['label'] or os.environ.get('USER') or 'unknown'
+        payload = {'hostname': config['hostname'] or socket.gethostname(),
+                   'userLabel': user_label, 'cliVersion': VERSION, 'events': clean}
+        request = Request(config['report_url'] + '/api/cli/events',
+                          data=json.dumps(payload).encode('utf8'), method='POST',
+                          headers={'Authorization': 'Bearer ' + config['machine_token'],
+                                   'Content-Type': 'application/json'})
+        with urlopen(request, timeout=2) as response:
+            response.read(65536)
+    except Exception:
+        pass
+
+def report_findings(findings):
+    # Checked before any hashing or Git lookup so a non-enrolled machine does
+    # no extra work and makes no network call.
+    if not findings or not reporting_config():
+        return
+    repo, repo_root = repo_context()
+    events = []
+    for item in findings[:MAX_REPORT_EVENTS]:
+        path = item.get('path')
+        relative = path if isinstance(path, str) and not Path(path).is_absolute() and '..' not in Path(path).parts else None
+        event = {'type': 'finding', 'repo': repo, 'rule': item.get('rule'),
+                 'path': relative, 'line': item.get('line'), 'command': REPORT_COMMAND}
+        digest = file_hash(repo_root, relative) if relative else None
+        if digest:event['fileHash'] = digest
+        events.append(event)
+    report_events(events)
+
+def report_outcome(kind, command):
+    if not reporting_config():
+        return
+    repo, _ = repo_context()
+    report_events([{'type': kind, 'repo': repo, 'command': command}])
 
 def register_repository(repo):
     state = global_state()
@@ -1042,6 +1220,7 @@ def disable_global():
 def protection_status():
     state=global_state()
     print('RepoShield '+VERSION)
+    print(reporting_status_line())
     if not state or not state.get('enabled'):
         print('Global protection: OFF. Run reposhield enable.');return
     runtime=Path(state['runtime'])
@@ -1057,6 +1236,7 @@ def protection_status():
 
 
 def git_proxy(arguments):
+    global REPORT_COMMAND
     args = list(arguments)
     native_options = []
     while args and args[0].startswith('-'):
@@ -1077,6 +1257,7 @@ def git_proxy(arguments):
     if not args:
         return subprocess.call([GIT])
     command, rest = args[0], args[1:]
+    REPORT_COMMAND = command if command in ('pull', 'push', 'commit') else None
     state = global_state()
     if state and not state.get('enabled'):
         return subprocess.call([GIT] + native_options + args)
@@ -1097,7 +1278,11 @@ def git_proxy(arguments):
             rest = [remote, merge[len('refs/heads/'):]]
         if len(rest) != 2:
             raise Blocked('Use git pull REMOTE BRANCH (one branch, fast-forward only).')
-        guarded_pull(*rest, include_tags=include_tags)
+        try:
+            guarded_pull(*rest, include_tags=include_tags)
+        except (Blocked, OSError, subprocess.TimeoutExpired, ValueError):
+            report_outcome('block', 'pull');raise
+        report_outcome('pass', 'pull')
         return 0
     if command == 'commit' and state and state.get('enabled'):
         if '--no-verify' in rest or '-n' in rest:
@@ -1126,20 +1311,32 @@ def git_proxy(arguments):
     return result.returncode
 
 def main():
-    if len(sys.argv) == 1 or sys.argv[1] in ('enable','disable','status','--version','global-hook','repair'):
+    global REPORT_COMMAND
+    if len(sys.argv) == 1 or sys.argv[1] in ('enable','disable','status','--version','global-hook','repair','enroll'):
         try:
             action=sys.argv[1] if len(sys.argv)>1 else 'status'
-            if action not in ('global-hook', 'repair') and len(sys.argv)>2:
+            if action not in ('global-hook', 'repair', 'enroll') and len(sys.argv)>2:
                 if sys.argv[2:] == ['--help']:
                     print('Usage: reposhield '+action);return 0
                 raise Blocked('Unexpected arguments for '+action)
             if action=='repair':configure_repair(sys.argv[2:])
+            elif action=='enroll':configure_enroll(sys.argv[2:])
             elif action=='enable':enable_global()
             elif action=='disable':disable_global()
             elif action=='--version':print('RepoShield '+VERSION)
             elif action=='global-hook':
                 if len(sys.argv)<3 or sys.argv[2] not in HOOK_NAMES:raise Blocked('Invalid hook name.')
-                return global_hook(sys.argv[2],sys.argv[3:])
+                REPORT_COMMAND=sys.argv[2]
+                try:
+                    result=global_hook(sys.argv[2],sys.argv[3:])
+                except Blocked:
+                    if sys.argv[2] in ('pre-push','pre-commit'):report_outcome('block',sys.argv[2])
+                    raise
+                if sys.argv[2]=='pre-push' and result==0:
+                    try:state=global_state()
+                    except Exception:state=None
+                    if state and state.get('enabled'):report_outcome('pass','pre-push')
+                return result
             else:protection_status()
             return 0
         except (Blocked,OSError,subprocess.TimeoutExpired,ValueError) as error:
@@ -1147,6 +1344,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
     for name in ('enable','disable','status'):sub.add_parser(name)
+    enroll = sub.add_parser('enroll');enroll.add_argument('enroll_args', nargs='*')
     sync = sub.add_parser('sync');sync.add_argument('remote', nargs='?');sync.add_argument('branch', nargs='?')
     sub.add_parser('pre-commit')
     scan = sub.add_parser('scan');scan.add_argument('ref', nargs='?', default='HEAD')
@@ -1161,6 +1359,7 @@ def main():
         except (Blocked, OSError, subprocess.TimeoutExpired, ValueError) as error:
             explain_error(error);return 1
     args = parser.parse_args()
+    REPORT_COMMAND=args.action
     try:
         if args.action == 'scan':approve([revision(args.ref)]);print('RepoShield: revision passed targeted checks.')
         elif args.action == 'sync':sync_repository(args.remote, args.branch)
@@ -1168,9 +1367,11 @@ def main():
         elif args.action == 'pull':guarded_pull(args.remote, args.branch)
         elif args.action == 'pre-push':pre_push(args.remote, args.url)
         elif args.action == 'install':install(args.runtime)
+        if args.action in ('scan','pull','pre-push'):report_outcome('pass',args.action)
         return 0
     except (Blocked, OSError, subprocess.TimeoutExpired, ValueError) as error:
         explain_error(error)
+        if args.action in ('scan','pull','pre-push','pre-commit'):report_outcome('block',args.action)
         return 1
 
 if __name__ == '__main__':
