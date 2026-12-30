@@ -843,7 +843,7 @@ def install(runtime):
 
 
 # Global protection is scoped to the current OS account, like npm -g with a user prefix.
-VERSION = '0.5.0'
+VERSION = '0.5.1'
 HOOK_NAMES = ['applypatch-msg','pre-applypatch','post-applypatch','pre-commit','pre-merge-commit',
     'prepare-commit-msg','commit-msg','post-commit','pre-rebase','post-checkout','post-merge',
     'pre-push','pre-auto-gc','post-rewrite','sendemail-validate','reference-transaction',
@@ -1006,7 +1006,9 @@ def report_events(events):
         request = Request(config['report_url'] + '/api/cli/events',
                           data=json.dumps(payload).encode('utf8'), method='POST',
                           headers={'Authorization': 'Bearer ' + config['machine_token'],
-                                   'Content-Type': 'application/json'})
+                                   'Content-Type': 'application/json',
+                                   # Cloudflare bot rules 403 the default Python-urllib UA.
+                                   'User-Agent': 'reposhield-cli/' + VERSION})
         with urlopen(request, timeout=2) as response:
             response.read(65536)
     except Exception:
