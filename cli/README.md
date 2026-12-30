@@ -116,3 +116,24 @@ Per this installation's cleanup policy, sync removes tracked files whose exact b
 Dirty checkouts, active merge/rebase operations, missing/common-ancestor ambiguity, unsafe current snapshots, unknown payloads, custom attribute drivers and incomplete scans remain blocked. A clean local repair already ahead of the remote is retained. Sync does not import tags; infected tags remain independently blocked by `git pull --tags`. For a branch-only pull use `git pull --no-tags origin main` while reviewing tags separately.
 
 If the remote itself still contains a detected payload, finish its web repair first, then run sync again. This resolves integration blocks; it does not revoke credentials or remove malware from another machine or runner that can rewrite GitHub.
+
+## Opt-in event reporting (v0.5.0)
+
+Reporting is **off by default**; a non-enrolled machine makes no network calls and guard verdicts and exit codes are identical. To opt in, enroll the machine once with the report URL and machine token issued by your RepoShield server:
+
+```sh
+reposhield enroll https://your-reposhield.example <machine-token> "Imran MacBook"
+reposhield status   # shows: Event reporting: ON (your-reposhield.example)
+```
+
+The optional label names this machine/user in reports. Enrollment is stored separately from guard state in `machine.json` (mode `0600`) inside the RepoShield global home, so `enable`/`disable` never wipe it. `REPOSHIELD_REPORT_URL` and `REPOSHIELD_MACHINE_TOKEN` environment variables override the enrolled values.
+
+When enrolled, the guard POSTs small JSON events to `<report_url>/api/cli/events` with the machine token as a Bearer credential (2-second timeout, failures silently ignored — reporting can never change a verdict or exit code): a `finding` event per detected file (capped at 100), a `block` event when scan/pull/pre-push/pre-commit is blocked, and a `pass` event after a successful scan, pull or pre-push. Each event carries only the type, command, repository name (from the `origin` remote, else the folder name), rule, repo-relative path, line number and the file's SHA-256 hash, plus hostname, label/OS user and CLI version. **No code, snippets or secrets ever leave the machine.**
+
+Stop reporting at any time:
+
+```sh
+reposhield enroll --off
+```
+
+That removes `machine.json`; also unset the two environment variables if you set them.

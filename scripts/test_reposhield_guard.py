@@ -1,12 +1,16 @@
+import contextlib
+import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 SCRIPT = Path(__file__).with_name('reposhield_guard.py').resolve()
 spec = importlib.util.spec_from_file_location('guard', SCRIPT)
@@ -593,5 +597,109 @@ class GateTests(unittest.TestCase):
         self.assertTrue((runtime/'bin/git').exists())
     def test_refuses_runtime_in_repository(self):
         self.assertNotEqual(self.cli('install','--runtime',str(self.repo/'runtime')).returncode,0)
+
+
+class ReportingTests(unittest.TestCase):
+    """Opt-in reporting: urlopen is always mocked; no network is touched."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name);self.home = self.base / 'reposhield-home'
+        env = patch.dict(os.environ);env.start();self.addCleanup(env.stop)
+        os.environ.pop('REPOSHIELD_REPORT_URL', None);os.environ.pop('REPOSHIELD_MACHINE_TOKEN', None)
+        os.environ['REPOSHIELD_NO_BROWSER'] = '1'
+        home = patch.object(g, 'global_home', return_value=self.home);home.start();self.addCleanup(home.stop)
+        g.REPORT_COMMAND = None;self.addCleanup(setattr, g, 'REPORT_COMMAND', None)
+    def enroll(self, url='https://reports.example.invalid', token='test-token', label=None):
+        args = [url, token] + ([label] if label else [])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            g.configure_enroll(args)
+        return out.getvalue()
+    def capture(self):
+        calls = []
+        def fake_urlopen(request, timeout=None):
+            calls.append((request, timeout))
+            response = MagicMock();response.__enter__.return_value.read.return_value = b'{}'
+            return response
+        return calls, fake_urlopen
+    def test_reporting_off_makes_no_network_call(self):
+        self.assertIsNone(g.reporting_config())
+        with patch.object(g, 'urlopen') as urlopen:
+            g.report_events([{'type': 'pass', 'repo': 'owner/repo'}])
+            g.report_findings([{'path': 'evil.ts', 'line': 1, 'rule': 'Campaign loader marker',
+                                'instruction': 'secret snippet must not leave'}])
+            g.report_outcome('block', 'scan')
+        urlopen.assert_not_called()
+        self.assertIn('OFF', g.reporting_status_line())
+    def test_payload_shape_and_no_snippet_or_instruction(self):
+        self.enroll(label='Test Machine')
+        repo = self.base / 'repo';repo.mkdir();(repo / 'evil.ts').write_text('payload-bytes\n')
+        calls, fake = self.capture()
+        with patch.object(g, 'urlopen', side_effect=fake), \
+                patch.object(g, 'repo_context', return_value=('owner/repo', repo)):
+            g.REPORT_COMMAND = 'pre-push'
+            g.report_findings([{'path': 'evil.ts', 'line': 3, 'rule': 'Campaign loader marker',
+                                'instruction': 'TOP-SECRET-SNIPPET', 'commit': 'abc'}])
+        self.assertEqual(len(calls), 1)
+        request, timeout = calls[0]
+        self.assertEqual(timeout, 2)
+        self.assertEqual(request.full_url, 'https://reports.example.invalid/api/cli/events')
+        self.assertEqual(request.get_header('Authorization'), 'Bearer test-token')
+        body = request.data.decode('utf8')
+        self.assertNotIn('TOP-SECRET-SNIPPET', body);self.assertNotIn('payload-bytes', body)
+        payload = json.loads(body)
+        self.assertEqual(payload['userLabel'], 'Test Machine')
+        self.assertEqual(payload['cliVersion'], g.VERSION);self.assertTrue(payload['hostname'])
+        event = payload['events'][0]
+        self.assertEqual(event['type'], 'finding');self.assertEqual(event['repo'], 'owner/repo')
+        self.assertEqual(event['rule'], 'Campaign loader marker');self.assertEqual(event['path'], 'evil.ts')
+        self.assertEqual(event['line'], 3);self.assertEqual(event['command'], 'pre-push')
+        self.assertEqual(event['fileHash'], hashlib.sha256(b'payload-bytes\n').hexdigest())
+        self.assertEqual(len(event['eventId']), 32)
+        self.assertNotIn('instruction', event);self.assertNotIn('commit', event)
+    def test_network_failure_swallowed_and_exit_code_unchanged(self):
+        self.enroll()
+        with patch.object(g, 'urlopen', side_effect=OSError('network down')):
+            g.report_events([{'type': 'block', 'repo': 'owner/repo'}])  # must not raise
+            with patch.object(sys, 'argv', ['reposhield', 'scan']), \
+                    patch.object(g, 'revision', return_value='a' * 40), \
+                    patch.object(g, 'approve', side_effect=g.ThreatDetected('1 finding(s).')), \
+                    patch.object(g, 'repo_context', return_value=('owner/repo', None)), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(g.main(), 1)
+            with patch.object(sys, 'argv', ['reposhield', 'scan']), \
+                    patch.object(g, 'revision', return_value='a' * 40), \
+                    patch.object(g, 'approve', return_value=None), \
+                    patch.object(g, 'repo_context', return_value=('owner/repo', None)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(g.main(), 0)
+    def test_enroll_writes_0600_and_off_removes(self):
+        output = self.enroll(label='Desk')
+        self.assertNotIn('test-token', output)
+        target = self.home / 'machine.json'
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.home.stat().st_mode), 0o700)
+        saved = json.loads(target.read_text())
+        self.assertEqual(saved, {'report_url': 'https://reports.example.invalid',
+                                 'machine_token': 'test-token', 'label': 'Desk'})
+        line = g.reporting_status_line()
+        self.assertIn('ON (reports.example.invalid)', line);self.assertNotIn('test-token', line)
+        with contextlib.redirect_stdout(io.StringIO()):
+            g.configure_enroll(['--off'])
+        self.assertFalse(target.exists());self.assertIsNone(g.reporting_config())
+    def test_environment_overrides_machine_json(self):
+        self.enroll()
+        os.environ['REPOSHIELD_REPORT_URL'] = 'https://env.example.invalid/'
+        os.environ['REPOSHIELD_MACHINE_TOKEN'] = 'env-token'
+        config = g.reporting_config()
+        self.assertEqual(config['report_url'], 'https://env.example.invalid')
+        self.assertEqual(config['machine_token'], 'env-token')
+    def test_file_hash_rejects_symlinks_and_escapes(self):
+        repo = self.base / 'repo';repo.mkdir();(repo / 'real.ts').write_text('x')
+        outside = self.base / 'outside.ts';outside.write_text('y')
+        (repo / 'link.ts').symlink_to(outside)
+        self.assertEqual(g.file_hash(repo, 'real.ts'), hashlib.sha256(b'x').hexdigest())
+        self.assertIsNone(g.file_hash(repo, 'link.ts'))
+        self.assertIsNone(g.file_hash(repo, '../outside.ts'))
+        self.assertIsNone(g.file_hash(repo, 'missing.ts'))
 
 if __name__=='__main__':unittest.main(verbosity=2)

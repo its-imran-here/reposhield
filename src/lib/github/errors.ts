@@ -13,6 +13,7 @@ export function publicError(error: unknown): string {
   return message
     .replace(/gh[opsu]_[A-Za-z0-9]+/g, "[token]")
     .replace(/github_pat_[A-Za-z0-9_]+/g, "[token]")
+    .replace(/rs_mach_[A-Za-z0-9_-]+/g, "[token]")
     .replace(/Bearer\s+\S+/gi, "Bearer [token]")
     .slice(0, 500);
 }
