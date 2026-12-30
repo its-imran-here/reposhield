@@ -1,0 +1,66 @@
+name: Malicious code scan
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan added lines for malicious patterns
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+          fi
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            BASE="$(git rev-list --max-parents=0 HEAD | tail -1)"
+            RANGE="$BASE"
+            DIFF_ARGS=(--root)
+          else
+            RANGE="$BASE...HEAD"
+            DIFF_ARGS=()
+          fi
+
+          # Flag tracked env / credential files in the change
+          if git diff "${DIFF_ARGS[@]}" --name-only "$RANGE" | grep -E '(^|/)\.env($|\.)' | grep -v '\.env\.example$'; then
+            echo "::error::Tracked .env file in change"
+            exit 1
+          fi
+
+          # Added lines only, excluding this workflow file itself
+          git diff "${DIFF_ARGS[@]}" --unified=0 "$RANGE" -- . ':(exclude).github/workflows/malicious-code-scan.yml' \
+            | grep -E '^\+' | grep -vE '^\+\+\+' > /tmp/added.txt || true
+
+          fail=0
+          check() {
+            if grep -nE "$1" /tmp/added.txt; then
+              echo "::error::Malicious pattern matched: $2"
+              fail=1
+            fi
+          }
+          check '\beval\s*\(' 'eval'
+          check '\batob\s*\(' 'atob'
+          check 'fromCharCode' 'fromCharCode'
+          check 'new Function\s*\(' 'Function constructor'
+          check '_0x[0-9a-fA-F]{4,}' '_0x obfuscation'
+          check '[A-Za-z0-9+/]{200,}={0,2}' 'long base64 string'
+          check 'https?://([0-9]{1,3}\.){3}[0-9]{1,3}' 'raw IP URL'
+          check 'task\.allowAutomaticTasks' 'VS Code automatic tasks'
+          if awk 'length($0) > 2000 { print NR": line over 2000 chars"; found=1 } END { exit !found }' /tmp/added.txt; then
+            echo "::error::Added line over 2000 characters"
+            fail=1
+          fi
+          exit "$fail"
