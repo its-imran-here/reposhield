@@ -644,6 +644,7 @@ class ReportingTests(unittest.TestCase):
         self.assertEqual(timeout, 2)
         self.assertEqual(request.full_url, 'https://reports.example.invalid/api/cli/events')
         self.assertEqual(request.get_header('Authorization'), 'Bearer test-token')
+        self.assertEqual(request.get_header('User-agent'), 'reposhield-cli/' + g.VERSION)
         body = request.data.decode('utf8')
         self.assertNotIn('TOP-SECRET-SNIPPET', body);self.assertNotIn('payload-bytes', body)
         payload = json.loads(body)
