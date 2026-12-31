@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import type { AdminData } from "@/lib/admin/types";
+import { MachinesDashboard } from "@/components/machines-dashboard";
 
 const ACTION_LABELS: Record<string, string> = {
   sign_in: "Signed in", sign_out: "Signed out", scan_started: "Started scan", scan_finished: "Finished scan",
@@ -15,7 +16,7 @@ const control = "field !h-10 w-full sm:w-auto";
 interface Filters { view: "users" | "activity"; action: string; outcome: string; period: string; engagement: string; userId: string; }
 const initial: Filters = { view: "activity", action: "", outcome: "", period: "all", engagement: "", userId: "" };
 
-export function AdminDashboard({ login }: { login: string }) {
+export function AdminDashboard({ login, initialSection = "activity" }: { login: string; initialSection?: "activity" | "users" | "machines" }) {
   const [filters, setFilters] = useState<Filters>(initial);
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
@@ -25,6 +26,8 @@ export function AdminDashboard({ login }: { login: string }) {
   const [loading, setLoading] = useState(true);
   const [refresh, setRefresh] = useState(0);
   const [selectedUser, setSelectedUser] = useState("");
+  const [section, setSection] = useState<"activity" | "users" | "machines">(initialSection);
+  const [enrollSignal, setEnrollSignal] = useState(0);
 
   useEffect(() => {
     const timer = setTimeout(() => { setSearch(query.trim()); setPage(1); }, 300);
@@ -32,6 +35,7 @@ export function AdminDashboard({ login }: { login: string }) {
   }, [query]);
 
   useEffect(() => {
+    if (section === "machines") return;
     const controller = new AbortController();
     setLoading(true); setError(null);
     const params = new URLSearchParams({ ...filters, q: search, page: String(page) });
@@ -45,7 +49,7 @@ export function AdminDashboard({ login }: { login: string }) {
       .catch((cause) => { if (!controller.signal.aborted) { setError(cause instanceof Error ? cause.message : "Could not load data."); setData(null); } })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [filters, search, page, refresh]);
+  }, [filters, search, page, refresh, section]);
 
   function change<K extends keyof Filters>(key: K, value: Filters[K]) {
     setFilters((current) => ({ ...current, [key]: value })); setPage(1);
@@ -77,15 +81,30 @@ export function AdminDashboard({ login }: { login: string }) {
         <section className="flex flex-wrap items-end justify-between gap-4">
           <div>
             <p className="text-xs font-medium uppercase tracking-[0.2em] text-primary">Administration</p>
-            <h1 className="mt-2 font-display text-3xl font-semibold tracking-tight">People & activity</h1>
-            <p className="mt-2 max-w-xl text-sm leading-6 text-mist">See who uses RepoShield and follow their scans and cleanups.</p>
+            <h1 className="mt-2 font-display text-3xl font-semibold tracking-tight">{section === "machines" ? "Machines & Emu" : "People & activity"}</h1>
+            <p className="mt-2 max-w-xl text-sm leading-6 text-mist">{section === "machines" ? "Which developer machines are reporting guard events, what they blocked, and Emu’s read on where reinfection starts." : "See who uses RepoShield and follow their scans and cleanups."}</p>
           </div>
           <div className="flex items-center gap-3">
-            {data && <span className="hidden text-xs text-mist md:inline">Updated {new Date(data.refreshedAt).toLocaleTimeString()}</span>}
-            <button type="button" className="btn-ghost !h-10" disabled={loading} onClick={() => setRefresh((n) => n + 1)}>{loading ? "Refreshing…" : "Refresh"}</button>
+            {section !== "machines" && data && <span className="hidden text-xs text-mist md:inline">Updated {new Date(data.refreshedAt).toLocaleTimeString()}</span>}
+            <button type="button" className="btn-ghost !h-10" disabled={section !== "machines" && loading} onClick={() => setRefresh((n) => n + 1)}>{section !== "machines" && loading ? "Refreshing…" : "Refresh"}</button>
+            {section === "machines" && <button type="button" className="btn-primary !h-10" onClick={() => setEnrollSignal((n) => n + 1)}>+ Enroll a machine</button>}
           </div>
         </section>
 
+        <div className="flex w-fit max-w-full flex-wrap gap-1 rounded-full border border-line p-1" role="tablist" aria-label="Admin sections">
+          {([["activity", "Activity log"], ["users", "Users"], ["machines", "Machines"]] as const).map(([value, label]) => (
+            <button key={value} type="button" role="tab" aria-selected={section === value}
+              onClick={() => { setSection(value); if (value !== "machines") { setPage(1); setSelectedUser(""); setFilters({ ...initial, view: value }); } }}
+              className={`flex h-9 items-center gap-1.5 rounded-full px-4 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${section === value ? "bg-primary text-on" : "text-mist hover:bg-muted hover:text-bone"}`}>
+              {label}
+              {value === "machines" && <span className={`rounded-full border px-1.5 py-px text-[10px] font-bold uppercase tracking-wide ${section === "machines" ? "border-on/35 bg-on/10" : "border-primary/35 bg-primary/10 text-primary"}`}>New</span>}
+            </button>
+          ))}
+        </div>
+
+        {section === "machines" ? (
+          <MachinesDashboard refreshSignal={refresh} enrollSignal={enrollSignal} />
+        ) : (<>
         <section aria-label="Project totals" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           {[
             { label: "Total users", value: data?.overview.users, note: "All registered accounts" },
@@ -104,14 +123,7 @@ export function AdminDashboard({ login }: { login: string }) {
         <section className="glass overflow-hidden rounded-2xl" aria-labelledby="admin-results-title">
           <div className="border-b border-line p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex gap-1 rounded-full border border-line p-1" role="group" aria-label="Admin views">
-                {(["activity", "users"] as const).map((view) => (
-                  <button key={view} type="button" aria-pressed={filters.view === view} onClick={() => { setPage(1); setSelectedUser(""); setFilters({ ...initial, view }); }}
-                    className={`h-9 rounded-full px-4 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${filters.view === view ? "bg-primary text-on" : "text-mist hover:bg-muted hover:text-bone"}`}>
-                    {view === "users" ? "Users" : "Activity log"}
-                  </button>
-                ))}
-              </div>
+              <span className="text-sm font-medium">{filters.view === "users" ? "Users" : "Activity log"}</span>
               <p id="admin-results-title" className="text-xs text-mist" aria-live="polite">{loading ? "Loading results…" : data ? `${count(data.total)} ${filters.view === "users" ? "users" : "actions"} found` : "Data unavailable"}</p>
             </div>
             <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-end">
@@ -179,6 +191,7 @@ export function AdminDashboard({ login }: { login: string }) {
           </footer>}
         </section>
         <p className="text-xs leading-5 text-mist">Activity records show sign-ins, scans, history views, and cleanup requests and outcomes. Earlier scans and cleanups are included; earlier sign-ins and failed attempts were not recorded.</p>
+        </>)}
       </main>
     </div>
   );

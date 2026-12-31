@@ -3,7 +3,7 @@ import { getPrisma } from "@/lib/db";
 import { CleanError } from "@/lib/github/errors";
 import { isSameOriginWrite } from "@/lib/github/request-origin";
 import { getGitHubToken } from "@/lib/github/session";
-import { createMachine, listMachines } from "@/lib/machines/machines";
+import { createMachine, listMachines, machinesOverview } from "@/lib/machines/machines";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,7 +18,8 @@ export async function GET(req: Request) {
   const db = getPrisma();
   if (!db) return Response.json({ error: "Machines need a connected database." }, { status: 503, headers });
   try {
-    return Response.json({ machines: await listMachines(db) }, { headers });
+    const machines = await listMachines(db);
+    return Response.json({ machines, overview: await machinesOverview(db, machines) }, { headers });
   } catch (error) {
     console.error("Could not list machines", error);
     return Response.json({ error: "Machine data is unavailable. Check the database connection and apply pending migrations." }, { status: 503, headers });

@@ -270,11 +270,13 @@ export async function ingestEvents(
 
 export interface MachineListEntry extends MachineSummary {
   eventCount: number;
+  cliVersion: string | null;
   lastEvents: Array<{
     type: string;
     command: string | null;
     repo: string | null;
     rule: string | null;
+    cliVersion: string | null;
     createdAt: Date;
   }>;
 }
@@ -290,13 +292,144 @@ export async function listMachines(db: PrismaClient): Promise<MachineListEntry[]
       events: {
         orderBy: { createdAt: "desc" },
         take: 5,
-        select: { type: true, command: true, repo: true, rule: true, createdAt: true },
+        select: { type: true, command: true, repo: true, rule: true, cliVersion: true, createdAt: true },
       },
     },
   });
   return machines.map(({ _count, events, ...machine }) => ({
     ...machine,
     eventCount: _count.events,
+    cliVersion: events.find((event) => event.cliVersion)?.cliVersion ?? null,
     lastEvents: events,
   }));
+}
+
+/** Revoke a machine token. Idempotent for an already-revoked machine. */
+export async function revokeMachine(db: PrismaClient, id: string): Promise<MachineSummary> {
+  if (!id || id.length > 64 || CONTROL_CHARS.test(id)) throw new CleanError("Machine not found.", 404);
+  await db.machine.updateMany({
+    where: { id, revokedAt: null },
+    data: { revokedAt: new Date() },
+  });
+  const machine = await db.machine.findUnique({ where: { id }, select: machineSelect });
+  if (!machine) throw new CleanError("Machine not found.", 404);
+  return machine;
+}
+
+export interface CliEventListEntry {
+  id: string;
+  type: string;
+  command: string | null;
+  repo: string | null;
+  rule: string | null;
+  path: string | null;
+  line: number | null;
+  fileHash: string | null;
+  cliVersion: string | null;
+  createdAt: Date;
+  machine: { id: string; label: string; hostname: string | null };
+}
+
+export interface CliEventPage {
+  events: CliEventListEntry[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+/** Cross-machine CLI events feed for the admin view, newest first. */
+export async function listCliEvents(
+  db: PrismaClient,
+  options: { type?: string | null; page?: number; pageSize?: number } = {},
+): Promise<CliEventPage> {
+  const type = options.type && (CLI_EVENT_TYPES as readonly string[]).includes(options.type) ? options.type : null;
+  const page = Math.min(10_000, Math.max(1, Math.floor(options.page ?? 1) || 1));
+  const pageSize = Math.min(100, Math.max(1, Math.floor(options.pageSize ?? 25) || 25));
+  const where = type ? { type } : {};
+  const [total, events] = await Promise.all([
+    db.cliEvent.count({ where }),
+    db.cliEvent.findMany({
+      where,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+      select: {
+        id: true, type: true, command: true, repo: true, rule: true, path: true,
+        line: true, fileHash: true, cliVersion: true, createdAt: true,
+        machine: { select: { id: true, label: true, hostname: true } },
+      },
+    }),
+  ]);
+  return { events, total, page, pageSize };
+}
+
+export interface MachinesOverview {
+  reporting: number;
+  enrolled: number;
+  quiet: number;
+  revoked: number;
+  events7d: number;
+  passed7d: number;
+  scans7d: number;
+  findings7d: number;
+  blocked7d: number;
+  reinfections7d: number;
+  latestReinfection: { repo: string; detectedAt: Date; cleanedAt: Date | null } | null;
+  refreshedAt: string;
+}
+
+const REPORTING_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** KPI totals + latest reinfection signal for the Machines tab. */
+export async function machinesOverview(
+  db: PrismaClient,
+  machines: MachineListEntry[],
+  now = new Date(),
+): Promise<MachinesOverview> {
+  const since = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+  const [byType, reinfectionRows] = await Promise.all([
+    db.cliEvent.groupBy({ by: ["type"], where: { createdAt: { gte: since } }, _count: { _all: true } }),
+    db.activity.findMany({
+      where: { action: "reinfection_detected", createdAt: { gte: since }, target: { not: null } },
+      orderBy: { createdAt: "desc" },
+      take: 100,
+      select: { target: true, createdAt: true },
+    }),
+  ]);
+  const countOf = (type: string) => byType.find((row) => row.type === type)?._count._all ?? 0;
+  const events7d = byType.reduce((sum, row) => sum + row._count._all, 0);
+  const revoked = machines.filter((machine) => machine.revokedAt).length;
+  const active = machines.filter((machine) => !machine.revokedAt);
+  const reporting = active.filter(
+    (machine) => machine.lastSeenAt && now.getTime() - machine.lastSeenAt.getTime() <= REPORTING_WINDOW_MS,
+  ).length;
+  const reinfectedRepos = new Set(reinfectionRows.map((row) => row.target).filter(Boolean));
+  let latestReinfection: MachinesOverview["latestReinfection"] = null;
+  const latest = reinfectionRows[0];
+  if (latest?.target) {
+    const cleaned = await db.remediation.findFirst({
+      where: { fullName: latest.target, mode: "commit", createdAt: { lte: latest.createdAt } },
+      orderBy: { createdAt: "desc" },
+      select: { createdAt: true },
+    });
+    latestReinfection = {
+      repo: latest.target,
+      detectedAt: latest.createdAt,
+      cleanedAt: cleaned?.createdAt ?? null,
+    };
+  }
+  return {
+    reporting,
+    enrolled: active.length,
+    quiet: active.length - reporting,
+    revoked,
+    events7d,
+    passed7d: countOf("pass"),
+    scans7d: countOf("scan"),
+    findings7d: countOf("finding"),
+    blocked7d: countOf("block"),
+    reinfections7d: reinfectedRepos.size,
+    latestReinfection,
+    refreshedAt: now.toISOString(),
+  };
 }
