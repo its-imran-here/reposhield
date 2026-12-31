@@ -5,16 +5,24 @@ import {
   generateMachineToken,
   hashMachineToken,
   ingestEvents,
+  listCliEvents,
+  listMachines,
+  machinesOverview,
+  revokeMachine,
   type MachineSummary,
 } from "@/lib/machines/machines";
 import { POST as postEvents } from "@/app/api/cli/events/route";
 import { GET as getMachines, POST as postMachine } from "@/app/api/machines/route";
+import { GET as getMachineEvents } from "@/app/api/machines/events/route";
+import { POST as postRevoke } from "@/app/api/machines/[id]/revoke/route";
 
 const { session, db } = vi.hoisted(() => ({
   session: vi.fn(),
   db: {
-    machine: { create: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn() },
-    cliEvent: { createMany: vi.fn() },
+    machine: { create: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+    cliEvent: { createMany: vi.fn(), count: vi.fn(), findMany: vi.fn(), groupBy: vi.fn() },
+    activity: { findMany: vi.fn() },
+    remediation: { findFirst: vi.fn() },
   },
 }));
 vi.mock("@/lib/github/session", () => ({ getGitHubToken: session }));
@@ -38,8 +46,10 @@ const machineRow: MachineSummary = {
 
 function fakeDb() {
   return {
-    machine: { create: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn() },
-    cliEvent: { createMany: vi.fn() },
+    machine: { create: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+    cliEvent: { createMany: vi.fn(), count: vi.fn(), findMany: vi.fn(), groupBy: vi.fn() },
+    activity: { findMany: vi.fn() },
+    remediation: { findFirst: vi.fn() },
   };
 }
 
@@ -205,12 +215,18 @@ describe("machines admin routes", () => {
     vi.stubEnv("ADMIN_GITHUB_IDS", "123");
     session.mockResolvedValue({ githubId: "123" });
     db.machine.findMany.mockResolvedValue([
-      { ...machineRow, _count: { events: 7 }, events: [{ type: "block", command: "pre-push", repo: "owner/demo", rule: "r1", createdAt: new Date() }] },
+      { ...machineRow, lastSeenAt: new Date(), _count: { events: 7 }, events: [{ type: "block", command: "pre-push", repo: "owner/demo", rule: "r1", cliVersion: "0.5.1", createdAt: new Date() }] },
     ]);
+    db.cliEvent.groupBy.mockResolvedValue([
+      { type: "block", _count: { _all: 2 } }, { type: "pass", _count: { _all: 5 } },
+    ]);
+    db.activity.findMany.mockResolvedValue([]);
     const response = await getMachines(new Request("http://localhost/api/machines"));
     expect(response.status).toBe(200);
-    const body = (await response.json()) as { machines: Array<Record<string, unknown>> };
+    const body = (await response.json()) as { machines: Array<Record<string, unknown>>; overview: Record<string, unknown> };
     expect(body.machines[0].eventCount).toBe(7);
+    expect(body.machines[0].cliVersion).toBe("0.5.1");
+    expect(body.overview).toMatchObject({ reporting: 1, enrolled: 1, events7d: 7, blocked7d: 2, passed7d: 5, reinfections7d: 0, latestReinfection: null });
     expect(body.machines[0].lastEvents).toHaveLength(1);
     expect((body.machines[0].lastEvents as Array<Record<string, unknown>>)[0].command).toBe("pre-push");
     expect(JSON.stringify(body)).not.toContain("tokenHash");
@@ -246,5 +262,110 @@ describe("machines admin routes", () => {
     );
     expect(response.status).toBe(403);
     expect(db.machine.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("machines dashboard backend", () => {
+  it("derives CLI version from the newest event that has one", async () => {
+    const fake = fakeDb();
+    fake.machine.findMany.mockResolvedValue([
+      { ...machineRow, _count: { events: 2 }, events: [
+        { type: "pass", command: "scan", repo: "a/b", rule: null, cliVersion: null, createdAt: new Date() },
+        { type: "pass", command: "scan", repo: "a/b", rule: null, cliVersion: "0.5.1", createdAt: new Date() },
+      ] },
+    ]);
+    const [machine] = await listMachines(fake as never);
+    expect(machine.cliVersion).toBe("0.5.1");
+    expect(JSON.stringify(machine)).not.toContain("tokenHash");
+  });
+
+  it("revokes idempotently and 404s unknown machines", async () => {
+    const fake = fakeDb();
+    fake.machine.updateMany.mockResolvedValue({ count: 1 });
+    fake.machine.findUnique.mockResolvedValue({ ...machineRow, revokedAt: new Date() });
+    await expect(revokeMachine(fake as never, "machine-1")).resolves.toMatchObject({ id: "machine-1" });
+    expect(fake.machine.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { id: "machine-1", revokedAt: null },
+    }));
+    fake.machine.findUnique.mockResolvedValue(null);
+    await expect(revokeMachine(fake as never, "missing")).rejects.toThrow(/not found/i);
+  });
+
+  it("lists cross-machine events with a validated type filter and pagination", async () => {
+    const fake = fakeDb();
+    fake.cliEvent.count.mockResolvedValue(30);
+    fake.cliEvent.findMany.mockResolvedValue([]);
+    await expect(listCliEvents(fake as never, { type: "block", page: 2, pageSize: 10 }))
+      .resolves.toMatchObject({ total: 30, page: 2, pageSize: 10 });
+    expect(fake.cliEvent.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { type: "block" }, skip: 10, take: 10,
+    }));
+    await listCliEvents(fake as never, { type: "exploded", page: -3, pageSize: 5000 });
+    expect(fake.cliEvent.findMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: {}, skip: 0, take: 100,
+    }));
+  });
+
+  it("computes overview KPIs and the latest reinfection", async () => {
+    const fake = fakeDb();
+    const now = new Date("2026-12-31T09:00:00Z");
+    fake.cliEvent.groupBy.mockResolvedValue([
+      { type: "pass", _count: { _all: 10 } }, { type: "block", _count: { _all: 1 } },
+      { type: "finding", _count: { _all: 2 } }, { type: "scan", _count: { _all: 3 } },
+    ]);
+    fake.activity.findMany.mockResolvedValue([
+      { target: "owner/demo", createdAt: new Date("2026-12-31T08:00:00Z") },
+      { target: "owner/demo", createdAt: new Date("2026-12-30T08:00:00Z") },
+    ]);
+    fake.remediation.findFirst.mockResolvedValue({ createdAt: new Date("2026-12-29T08:00:00Z") });
+    const machines = [
+      { ...machineRow, lastSeenAt: new Date("2026-12-31T08:30:00Z"), eventCount: 5, cliVersion: "0.5.1", lastEvents: [] },
+      { ...machineRow, id: "machine-2", lastSeenAt: new Date("2026-12-28T08:30:00Z"), eventCount: 1, cliVersion: null, lastEvents: [] },
+      { ...machineRow, id: "machine-3", revokedAt: new Date(), eventCount: 0, cliVersion: null, lastEvents: [] },
+    ];
+    const overview = await machinesOverview(fake as never, machines as never, now);
+    expect(overview).toMatchObject({
+      reporting: 1, enrolled: 2, quiet: 1, revoked: 1,
+      events7d: 16, passed7d: 10, blocked7d: 1, findings7d: 2, scans7d: 3, reinfections7d: 1,
+    });
+    expect(overview.latestReinfection?.repo).toBe("owner/demo");
+    expect(overview.latestReinfection?.cleanedAt).toEqual(new Date("2026-12-29T08:00:00Z"));
+  });
+
+  it("guards the events and revoke routes admin-only", async () => {
+    session.mockResolvedValue(null);
+    expect((await getMachineEvents(new Request("http://localhost/api/machines/events"))).status).toBe(401);
+    vi.stubEnv("ADMIN_GITHUB_IDS", "123");
+    session.mockResolvedValue({ githubId: "456" });
+    expect((await getMachineEvents(new Request("http://localhost/api/machines/events"))).status).toBe(403);
+    const revoke = await postRevoke(
+      new Request("http://localhost/api/machines/machine-1/revoke", {
+        method: "POST", headers: { "content-type": "application/json", origin: "http://localhost" }, body: "{}",
+      }),
+      { params: Promise.resolve({ id: "machine-1" }) },
+    );
+    expect(revoke.status).toBe(403);
+    expect(db.machine.updateMany).not.toHaveBeenCalled();
+  });
+
+  it("revokes for an admin and rejects cross-origin revoke", async () => {
+    vi.stubEnv("ADMIN_GITHUB_IDS", "123");
+    session.mockResolvedValue({ githubId: "123" });
+    db.machine.updateMany.mockResolvedValue({ count: 1 });
+    db.machine.findUnique.mockResolvedValue({ ...machineRow, revokedAt: new Date() });
+    const ok = await postRevoke(
+      new Request("http://localhost/api/machines/machine-1/revoke", {
+        method: "POST", headers: { "content-type": "application/json", origin: "http://localhost" }, body: "{}",
+      }),
+      { params: Promise.resolve({ id: "machine-1" }) },
+    );
+    expect(ok.status).toBe(200);
+    const cross = await postRevoke(
+      new Request("http://localhost/api/machines/machine-1/revoke", {
+        method: "POST", headers: { "content-type": "application/json", origin: "https://elsewhere.example" }, body: "{}",
+      }),
+      { params: Promise.resolve({ id: "machine-1" }) },
+    );
+    expect(cross.status).toBe(403);
   });
 });
